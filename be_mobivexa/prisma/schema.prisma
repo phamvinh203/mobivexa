@@ -370,7 +370,7 @@ model Order {
 // (3) giữ lại các giao dịch không khớp đơn để admin xử lý thay vì nuốt im lặng.
 model SePayTransaction {
   id      String @id @default(uuid())
-  sepayId Int    @unique // payload.id từ SePay — khoá chống trùng
+  sepayId String @unique // payload.id từ SePay — khoá chống trùng
 
   gateway         String
   accountNumber   String?
@@ -400,6 +400,7 @@ model SePayTransaction {
   @@index([status])
   @@index([orderId])
   @@index([transactionDate])
+  @@unique([accountNumber, referenceCode])
   @@map("sepay_transactions")
 }
 

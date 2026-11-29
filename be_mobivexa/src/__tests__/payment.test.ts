@@ -10,6 +10,7 @@ const mockPrisma = vi.hoisted(() => ({
     groupBy:    vi.fn(),
   },
   sePayTransaction: {
+    findFirst: vi.fn(),
     findUnique: vi.fn(),
     findMany:   vi.fn(),
     count:      vi.fn(),
@@ -71,7 +72,9 @@ function postWebhook(payload: unknown, headers: Record<string, string> = { 'x-se
 
 beforeEach(() => {
   vi.clearAllMocks()
+  mockPrisma.sePayTransaction.findFirst.mockResolvedValue(null)
   vi.unstubAllGlobals()
+  vi.unstubAllEnvs()
   // Mặc định: chưa từng ghi nhận giao dịch này, và create/update trả về input
   mockPrisma.sePayTransaction.findUnique.mockResolvedValue(null)
   mockPrisma.sePayTransaction.create.mockImplementation(async ({ data }: { data: unknown }) => data)
@@ -366,7 +369,7 @@ describe('POST /api/webhooks/sepay (xử lý)', () => {
 describe('GET /api/admin/payment/transactions', () => {
   const TX_ROW = {
     id:             'tx-1',
-    sepayId:        123456,
+    sepayId:        '123456',
     transferAmount: 500000,
     status:         'UNMATCHED',
     orderCode:      null,
@@ -423,7 +426,7 @@ describe('GET /api/admin/payment/transactions', () => {
 describe('POST /api/admin/payment/transactions/:txId/match', () => {
   const UNMATCHED_TX = {
     id:              'tx-1',
-    sepayId:         123456,
+    sepayId:         '123456',
     transferType:    'in',
     transferAmount:  500000,
     status:          'UNMATCHED',
@@ -569,16 +572,51 @@ describe('POST /api/admin/payment/sync', () => {
     // amount_in > 0 → transferType 'in', và số tiền lấy từ amount_in
     expect(mockPrisma.sePayTransaction.create).toHaveBeenCalledWith(
       expect.objectContaining({
-        data: expect.objectContaining({ sepayId: 789, transferType: 'in', source: 'SYNC', status: 'MATCHED' }),
+        data: expect.objectContaining({ sepayId: '789', transferType: 'in', source: 'SYNC', status: 'MATCHED' }),
       })
     )
     expect(fetchFn.mock.calls[0][0]).toContain('/userapi/transactions/list')
   })
 
+  it('sandbox dùng API v2, UUID và chỉ nhận tài khoản đã cấu hình', async () => {
+    vi.stubEnv('SEPAY_API_URL', 'https://userapi-sandbox.sepay.vn')
+    const id = 'a1b2c3d4-e5f6-7890-abcd-ef1234567890'
+    const fetchFn = mockFetch({ status: 'success', data: [
+      { ...API_TX, id, transaction_date: '2024-01-02T08:30:00+07:00', amount_in: 500000 },
+      { ...API_TX, id: 'other', account_number: 'another-account' },
+    ] })
+    mockPrisma.order.findUnique.mockResolvedValue(BASE_ORDER)
+    const res = await sync()
+    expect(res.status).toBe(200)
+    expect(res.body).toMatchObject({ fetched: 1, matched: 1 })
+    const url = new URL(fetchFn.mock.calls[0][0])
+    expect(url.origin + url.pathname).toBe('https://userapi-sandbox.sepay.vn/v2/transactions')
+    expect(url.searchParams.get('per_page')).toBe('50')
+    expect(url.searchParams.get('timestamp_format')).toBe('iso8601')
+    expect(mockPrisma.sePayTransaction.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ sepayId: id }),
+    }))
+  })
+
+  it('sandbox không ghi trùng giao dịch webhook có ID số nhưng cùng mã tham chiếu', async () => {
+    vi.stubEnv('SEPAY_API_URL', 'https://userapi-sandbox.sepay.vn')
+    mockFetch({ data: [{ ...API_TX, id: 'a1b2c3d4-e5f6-7890-abcd-ef1234567890' }] })
+    mockPrisma.sePayTransaction.findFirst.mockResolvedValue({ status: 'MATCHED', orderCode: BASE_ORDER.orderCode })
+    const res = await sync()
+    expect(res.body).toMatchObject({ fetched: 1, duplicate: 1, matched: 0 })
+    expect(mockPrisma.sePayTransaction.create).not.toHaveBeenCalled()
+  })
+
+  it('sandbox báo lỗi nếu response sai hợp đồng thay vì báo đồng bộ rỗng', async () => {
+    vi.stubEnv('SEPAY_API_URL', 'https://userapi-sandbox.sepay.vn')
+    mockFetch({ transactions: [] })
+    expect((await sync()).status).toBe(502)
+  })
+
   it('200 - giao dịch đã ghi nhận trước đó được đếm là duplicate', async () => {
     mockFetch({ transactions: [API_TX] })
     mockPrisma.sePayTransaction.findMany.mockResolvedValue([
-      { sepayId: 789, status: 'MATCHED', orderCode: 'ORD-20240101-AABBCC' },
+      { sepayId: '789', status: 'MATCHED', orderCode: 'ORD-20240101-AABBCC' },
     ])
 
     const res = await sync()
@@ -593,7 +631,7 @@ describe('POST /api/admin/payment/sync', () => {
     mockPrisma.order.findUnique.mockResolvedValue(BASE_ORDER)
     // 789 đã ghi nhận từ trước; 790 (khớp đơn) và 791 (tiền ra) là mới
     mockPrisma.sePayTransaction.findMany.mockResolvedValue([
-      { sepayId: 789, status: 'MATCHED', orderCode: 'ORD-20240101-AABBCC' },
+      { sepayId: '789', status: 'MATCHED', orderCode: 'ORD-20240101-AABBCC' },
     ])
 
     const res = await sync()
@@ -602,7 +640,7 @@ describe('POST /api/admin/payment/sync', () => {
     expect(res.body).toMatchObject({ fetched: 3, matched: 1, unmatched: 0, ignored: 1, duplicate: 1 })
     expect(mockPrisma.sePayTransaction.findMany).toHaveBeenCalledTimes(1)
     expect(mockPrisma.sePayTransaction.findMany).toHaveBeenCalledWith({
-      where:  { sepayId: { in: [789, 790, 791] } },
+      where:  { sepayId: { in: ['789', '790', '791'] } },
       select: { sepayId: true, status: true, orderCode: true },
     })
     expect(mockPrisma.sePayTransaction.findUnique).not.toHaveBeenCalled()
@@ -630,7 +668,7 @@ describe('POST /api/admin/payment/sync', () => {
     const res = await sync()
 
     expect(res.status).toBe(200)
-    expect(mockPrisma.sePayTransaction.findMany.mock.calls[0][0].where).toEqual({ sepayId: { in: [789] } })
+    expect(mockPrisma.sePayTransaction.findMany.mock.calls[0][0].where).toEqual({ sepayId: { in: ['789'] } })
     expect(res.body).toMatchObject({ fetched: 2, matched: 1 })
   })
 
@@ -829,7 +867,7 @@ describe('Email thông báo đã thanh toán', () => {
 
   it('admin gán tay giao dịch matchTransaction → sendOrderPaidEmail đúng 1 lần', async () => {
     mockPrisma.sePayTransaction.findUnique.mockResolvedValue({
-      id: 'tx-1', sepayId: 123456, transferType: 'in', transferAmount: 500000,
+      id: 'tx-1', sepayId: '123456', transferType: 'in', transferAmount: 500000,
       status: 'UNMATCHED', transactionDate: new Date('2024-01-01T10:00:00Z'),
     })
     mockPrisma.order.findUnique.mockResolvedValue(BASE_ORDER)

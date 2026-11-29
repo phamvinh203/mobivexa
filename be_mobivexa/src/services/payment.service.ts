@@ -20,7 +20,6 @@ const BANK_ID      = process.env.SEPAY_BANK_ID        ?? ''
 const ACCOUNT_NO   = process.env.SEPAY_ACCOUNT_NUMBER ?? ''
 const ACCOUNT_NAME = process.env.SEPAY_ACCOUNT_NAME   ?? ''
 
-const SEPAY_API_URL   = process.env.SEPAY_API_URL   ?? 'https://my.sepay.vn'
 const SEPAY_API_TOKEN = process.env.SEPAY_API_TOKEN ?? ''
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -43,7 +42,7 @@ const serializeTx = <T extends { transferAmount: Prisma.Decimal }>(tx: T) =>
 
 function normalizeWebhook(p: SePayWebhookPayload): NormalizedSePayTx {
   return {
-    sepayId:         Number(p.id),
+    sepayId:         String(p.id),
     gateway:         p.gateway || 'unknown',
     accountNumber:   p.accountNumber || null,
     transferType:    p.transferType,
@@ -63,13 +62,13 @@ function normalizeApiTx(t: SePayApiTransaction): NormalizedSePayTx {
   const isIn      = amountIn > 0
 
   return {
-    sepayId:         Number(t.id),
+    sepayId:         String(t.id),
     gateway:         t.bank_brand_name || 'unknown',
     accountNumber:   t.account_number || null,
     transferType:    isIn ? 'in' : 'out',
     transferAmount:  isIn ? amountIn : amountOut,
     content:         t.transaction_content ?? '',
-    referenceCode:   t.reference_number ?? null,
+    referenceCode:   t.reference_number || null,
     transactionDate: new Date(t.transaction_date),
     source:          'SYNC',
     raw:             t,
@@ -208,9 +207,9 @@ type KnownTx = { status: SePayTxStatus; orderCode: string | null }
 // từng giao dịch; webhook đơn lẻ không truyền → vẫn findUnique như cũ.
 async function ingestTransaction(
   tx: NormalizedSePayTx,
-  known?: Map<number, KnownTx>
+  known?: Map<string, KnownTx>
 ): Promise<IngestResult> {
-  if (!Number.isFinite(tx.sepayId)) {
+  if (!/^(?:[1-9]\d*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(tx.sepayId)) {
     return { handled: false, reason: 'Payload thiếu id giao dịch' }
   }
   if (isNaN(tx.transactionDate.getTime())) {
@@ -226,6 +225,14 @@ async function ingestTransaction(
       })
   if (existing) {
     return { handled: false, duplicate: true, status: existing.status, orderCode: existing.orderCode ?? undefined }
+  }
+
+  if (tx.referenceCode && tx.accountNumber) {
+    const same = await prisma.sePayTransaction.findFirst({
+      where: { referenceCode: tx.referenceCode, accountNumber: tx.accountNumber },
+      select: { status: true, orderCode: true },
+    })
+    if (same) return { handled: false, duplicate: true, status: same.status, orderCode: same.orderCode ?? undefined }
   }
 
   try {
@@ -383,16 +390,23 @@ export async function syncFromSePay(opts: { limit?: number; from?: string; to?: 
   if (!SEPAY_API_TOKEN) throw new AppError(500, 'Chưa cấu hình SEPAY_API_TOKEN')
 
   // Guard `?limit=abc`: Number() ra NaN thì gửi 'NaN' lên SePay là bẻ API — về mặc định 50
+  const apiUrl = (process.env.SEPAY_API_URL ?? 'https://my.sepay.vn').replace(/\/$/, '')
+  const sandbox = apiUrl === 'https://userapi-sandbox.sepay.vn'
+  if (sandbox && !ACCOUNT_NO) throw new AppError(500, 'Chưa cấu hình SEPAY_ACCOUNT_NUMBER')
   const requested = Number(opts.limit)
   const limit = Number.isFinite(requested) && requested > 0 ? requested : 50
-  const params = new URLSearchParams({ limit: String(Math.min(limit, 200)) })
-  if (ACCOUNT_NO) params.set('account_number', ACCOUNT_NO)
-  if (opts.from)  params.set('transaction_date_min', opts.from)
-  if (opts.to)    params.set('transaction_date_max', opts.to)
+  const params = new URLSearchParams({ [sandbox ? 'per_page' : 'limit']: String(Math.min(limit, sandbox ? 100 : 200)) })
+  if (ACCOUNT_NO && !sandbox) params.set('account_number', ACCOUNT_NO)
+  if (sandbox) {
+    params.set('timestamp_format', 'iso8601')
+    params.set('transaction_date_sort', 'desc')
+  }
+  if (opts.from)  params.set(sandbox ? 'transaction_date_from' : 'transaction_date_min', opts.from)
+  if (opts.to)    params.set(sandbox ? 'transaction_date_to' : 'transaction_date_max', opts.to)
 
   let res: globalThis.Response
   try {
-    res = await fetch(`${SEPAY_API_URL}/userapi/transactions/list?${params}`, {
+    res = await fetch(`${apiUrl}${sandbox ? '/v2/transactions' : '/userapi/transactions/list'}?${params}`, {
       headers: { Authorization: `Bearer ${SEPAY_API_TOKEN}` },
       signal:  AbortSignal.timeout(15_000),
     })
@@ -402,17 +416,23 @@ export async function syncFromSePay(opts: { limit?: number; from?: string; to?: 
 
   if (!res.ok) throw new AppError(502, `SePay API trả về lỗi ${res.status}`)
 
-  const data = (await res.json()) as { transactions?: SePayApiTransaction[] }
-  const list = data.transactions ?? []
+  let data: { transactions?: SePayApiTransaction[]; data?: SePayApiTransaction[] }
+  try {
+    data = await res.json() as typeof data
+  } catch {
+    throw new AppError(502, 'SePay API trả về dữ liệu không hợp lệ')
+  }
+  const rows = sandbox ? data?.data : data?.transactions
+  if (!Array.isArray(rows)) throw new AppError(502, 'SePay API thiếu danh sách giao dịch')
+  const list = sandbox ? rows.filter((t) => t.account_number === ACCOUNT_NO) : rows
 
   const summary = { fetched: list.length, matched: 0, unmatched: 0, ignored: 0, duplicate: 0 }
 
   const txs = list.map(normalizeApiTx)
 
-  // Dedupe cả lô bằng 1 query thay vì 1 findUnique/giao dịch. id không hữu hạn bị
-  // ingestTransaction loại sớm nên không đưa vào `in` (Prisma sẽ reject NaN).
-  const ids = txs.map((t) => t.sepayId).filter(Number.isFinite)
-  const known = new Map<number, KnownTx>()
+  // Prefetch ID; mã tham chiếu đối chiếu thêm để UUID v2 không trùng webhook ID số.
+  const ids = txs.map((t) => t.sepayId).filter((id) => /^(?:[1-9]\d*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(id))
+  const known = new Map<string, KnownTx>()
   if (ids.length) {
     const rows = await prisma.sePayTransaction.findMany({
       where:  { sepayId: { in: ids } },
