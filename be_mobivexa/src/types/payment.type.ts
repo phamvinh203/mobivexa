@@ -24,8 +24,8 @@ export interface SePayApiTransaction {
   bank_brand_name: string
   account_number: string
   transaction_date: string
-  amount_out: string
-  amount_in: string
+  amount_out: string | number
+  amount_in: string | number
   accumulated: string
   transaction_content: string | null
   reference_number: string | null
@@ -36,7 +36,7 @@ export interface SePayApiTransaction {
 // Dạng chuẩn hoá dùng nội bộ — cả webhook lẫn sync đều quy về shape này
 // trước khi đi vào ingestTransaction, để logic khớp đơn chỉ viết một lần.
 export interface NormalizedSePayTx {
-  sepayId: number
+  sepayId: string
   gateway: string
   accountNumber: string | null
   transferType: 'in' | 'out'
